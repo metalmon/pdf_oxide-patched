@@ -5,7 +5,21 @@
 
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
-use crate::object::Object;
+use crate::object::{Object, ObjectRef};
+use std::collections::HashSet;
+
+/// Deepest outline level descended into, bounding the `/First` recursion the way
+/// [`NAME_TREE_MAX_DEPTH`] bounds the destination name tree (foundation §6.3
+/// untrusted-input limits). An item at the cap keeps its own title and
+/// destination and loses only its children, so a legitimate deep outline is
+/// truncated rather than dropped.
+const OUTLINE_MAX_DEPTH: u8 = 32;
+
+/// Longest chain of indirect references followed to reach a destination. A
+/// `/Dest` may legitimately be given as a reference to the dest array, but a
+/// reference that resolves to another reference is already unusual and one that
+/// resolves to ITSELF is a corrupt file that would otherwise recurse for ever.
+const DEST_MAX_INDIRECTION: u8 = 8;
 
 /// A single outline item (bookmark) in the document hierarchy.
 #[derive(Debug, Clone)]
@@ -81,12 +95,23 @@ impl PdfDocument {
             None => return Ok(None),
         };
 
-        // Parse outline items at root level
+        // Parse outline items at root level.
+        //
+        // `visited` spans the WHOLE tree, not one sibling chain: every item in an
+        // outline has exactly one parent and appears once, so meeting a reference
+        // twice means the file is cyclic and the walk must stop. Without it a
+        // `/Next` that points back up loops for ever, growing `items` as it goes,
+        // and a `/First` cycle overflows the stack — neither of which a caller can
+        // catch, since a stack overflow aborts the process rather than unwinding.
+        let mut visited = HashSet::new();
         let mut items = Vec::new();
         let mut current_ref = Some(first_ref);
 
         while let Some(item_ref) = current_ref {
-            if let Ok(item) = self.parse_outline_item(item_ref) {
+            if !visited.insert(item_ref) {
+                break;
+            }
+            if let Ok(item) = self.parse_outline_item(item_ref, &mut visited, 0) {
                 items.push(item);
             }
 
@@ -109,7 +134,16 @@ impl PdfDocument {
     }
 
     /// Parse a single outline item and its children recursively.
-    fn parse_outline_item(&self, item_ref: crate::object::ObjectRef) -> Result<OutlineItem> {
+    ///
+    /// `visited` carries every item reference already parsed anywhere in this
+    /// outline and `depth` the current level; both exist to bound a cyclic or
+    /// absurdly deep tree. See [`OUTLINE_MAX_DEPTH`].
+    fn parse_outline_item(
+        &self,
+        item_ref: ObjectRef,
+        visited: &mut HashSet<ObjectRef>,
+        depth: u8,
+    ) -> Result<OutlineItem> {
         let item_obj = self.load_object(item_ref)?;
 
         // Extract title. `/Title` is a PDF text string (ISO 32000-1
@@ -133,26 +167,32 @@ impl PdfDocument {
         // Extract destination
         let dest = self.parse_outline_destination(&item_obj)?;
 
-        // Parse children if present
+        // Parse children if present. At the depth cap the item keeps its title and
+        // destination and simply has no children: truncation, not omission.
         let mut children = Vec::new();
-        if let Some(dict) = item_obj.as_dict() {
-            if let Some(Object::Reference(first_child_ref)) = dict.get("First") {
-                let mut child_ref = Some(*first_child_ref);
+        if depth < OUTLINE_MAX_DEPTH {
+            if let Some(dict) = item_obj.as_dict() {
+                if let Some(Object::Reference(first_child_ref)) = dict.get("First") {
+                    let mut child_ref = Some(*first_child_ref);
 
-                while let Some(c_ref) = child_ref {
-                    if let Ok(child) = self.parse_outline_item(c_ref) {
-                        children.push(child);
+                    while let Some(c_ref) = child_ref {
+                        if !visited.insert(c_ref) {
+                            break;
+                        }
+                        if let Ok(child) = self.parse_outline_item(c_ref, visited, depth + 1) {
+                            children.push(child);
+                        }
+
+                        // Get next sibling
+                        let child_obj = self.load_object(c_ref)?;
+                        child_ref = match child_obj.as_dict() {
+                            Some(dict) => match dict.get("Next") {
+                                Some(Object::Reference(obj_ref)) => Some(*obj_ref),
+                                _ => None,
+                            },
+                            None => None,
+                        };
                     }
-
-                    // Get next sibling
-                    let child_obj = self.load_object(c_ref)?;
-                    child_ref = match child_obj.as_dict() {
-                        Some(dict) => match dict.get("Next") {
-                            Some(Object::Reference(obj_ref)) => Some(*obj_ref),
-                            _ => None,
-                        },
-                        None => None,
-                    };
                 }
             }
         }
@@ -173,7 +213,7 @@ impl PdfDocument {
 
         // Try /Dest entry first
         if let Some(dest_obj) = dict.get("Dest") {
-            return self.resolve_destination(dest_obj);
+            return self.resolve_destination(dest_obj, 0);
         }
 
         // Try /A (action) entry
@@ -189,7 +229,7 @@ impl PdfDocument {
         // Look for destination under /D key
         if let Some(Object::Dictionary(action)) = action {
             if let Some(dest_obj) = action.get("D") {
-                return self.resolve_destination(dest_obj);
+                return self.resolve_destination(dest_obj, 0);
             }
         }
 
@@ -227,14 +267,16 @@ impl PdfDocument {
         };
         // The found value is a dest array (or was already normalised
         // from a `<< /D [...] >>` wrapper). Reuse the array path.
-        match self.resolve_destination(&dest)? {
+        match self.resolve_destination(&dest, 0)? {
             Some(Destination::PageIndex(i)) => Ok(Some(i)),
             _ => Ok(None),
         }
     }
 
     /// Resolve a destination object to a Destination enum.
-    fn resolve_destination(&self, dest_obj: &Object) -> Result<Option<Destination>> {
+    /// `depth` bounds the chain of indirect references followed — see
+    /// [`DEST_MAX_INDIRECTION`]. Callers that start a fresh resolution pass 0.
+    fn resolve_destination(&self, dest_obj: &Object, depth: u8) -> Result<Option<Destination>> {
         match dest_obj {
             // Named destination — a byte string (`/Dest (name)`) or a
             // name object (`/Dest /name`). Resolve via the catalog
@@ -271,8 +313,13 @@ impl PdfDocument {
 
             // Indirect reference to destination
             Object::Reference(dest_ref) => {
+                // A reference that resolves to itself is a corrupt file, not a
+                // destination; stop rather than recurse until the stack dies.
+                if depth >= DEST_MAX_INDIRECTION {
+                    return Ok(None);
+                }
                 let resolved = self.load_object(*dest_ref)?;
-                self.resolve_destination(&resolved)
+                self.resolve_destination(&resolved, depth + 1)
             },
 
             _ => Ok(None),
@@ -616,5 +663,134 @@ mod tests {
     fn no_dests_no_names_is_none() {
         let cat = HashMap::from([("Type".to_string(), Object::Name("Catalog".to_string()))]);
         assert!(lookup_named_dest(&cat, b"anything", &no_resolve(), 0).is_none());
+    }
+
+    /// Assembles a one-page PDF whose catalog points at `/Outlines`, from object
+    /// bodies given as strings. Object 1 is the catalog, 2 the page tree, 3 the
+    /// page, 4 the outline root; `items` start at object 5.
+    fn pdf_with_outline_objects(root_first: &str, items: &[&str]) -> Vec<u8> {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources <<>> >>".to_string(),
+            format!("<< /Type /Outlines /First {root_first} >>"),
+        ];
+        objects.extend(items.iter().map(|s| s.to_string()));
+
+        let mut bytes = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = bytes.len();
+        bytes.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        bytes.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in &offsets {
+            bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        bytes.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        bytes
+    }
+
+    /// A `/Next` chain that points back at itself must terminate instead of
+    /// looping for ever while `items` grows — adversarial-input safety
+    /// (foundation §6.3), same contract as `names_tree_cyclic_kids_is_bounded`.
+    #[test]
+    fn outline_cyclic_next_is_bounded() {
+        let bytes = pdf_with_outline_objects("5 0 R", &["<< /Title (A) /Next 5 0 R >>"]);
+        let doc = PdfDocument::from_bytes(bytes).expect("fixture parses");
+
+        let outline = doc.get_outline().expect("no error").expect("one item");
+
+        assert_eq!(outline.len(), 1, "the repeat is dropped, not followed");
+        assert_eq!(outline[0].title, "A");
+    }
+
+    /// A `/First` that points at its own item must terminate. Unguarded this
+    /// recurses until the stack dies, and a stack overflow ABORTS the process
+    /// rather than unwinding, so no caller can catch it.
+    #[test]
+    fn outline_cyclic_first_is_bounded() {
+        let bytes = pdf_with_outline_objects("5 0 R", &["<< /Title (A) /First 5 0 R >>"]);
+        let doc = PdfDocument::from_bytes(bytes).expect("fixture parses");
+
+        let outline = doc.get_outline().expect("no error").expect("one item");
+
+        assert_eq!(outline.len(), 1);
+        assert!(outline[0].children.is_empty(), "its only child is itself");
+    }
+
+    /// Two items pointing `/First` at each other: the cycle spans levels, which
+    /// is why `visited` has to span the whole tree rather than one sibling chain.
+    #[test]
+    fn outline_mutual_first_cycle_is_bounded() {
+        let bytes = pdf_with_outline_objects(
+            "5 0 R",
+            &[
+                "<< /Title (A) /First 6 0 R >>",
+                "<< /Title (B) /First 5 0 R >>",
+            ],
+        );
+        let doc = PdfDocument::from_bytes(bytes).expect("fixture parses");
+
+        let outline = doc.get_outline().expect("no error").expect("items");
+
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].title, "A");
+        assert_eq!(outline[0].children.len(), 1, "B is reached once");
+        assert!(
+            outline[0].children[0].children.is_empty(),
+            "and does not lead back to A"
+        );
+    }
+
+    /// A `/Dest` given as an indirect reference that resolves to itself must
+    /// yield no destination instead of recursing until the stack dies.
+    #[test]
+    fn outline_self_referential_dest_is_bounded() {
+        let bytes = pdf_with_outline_objects("5 0 R", &["<< /Title (A) /Dest 6 0 R >>", "6 0 R"]);
+        let doc = PdfDocument::from_bytes(bytes).expect("fixture parses");
+
+        let outline = doc.get_outline().expect("no error").expect("one item");
+
+        assert_eq!(outline.len(), 1);
+        assert!(outline[0].dest.is_none(), "unresolvable, not fatal");
+    }
+
+    /// The guards must not cost a healthy outline anything: a parent with two
+    /// real children still arrives whole.
+    #[test]
+    fn a_healthy_two_level_outline_is_unchanged() {
+        let bytes = pdf_with_outline_objects(
+            "5 0 R",
+            &[
+                "<< /Title (Chapter) /First 6 0 R >>",
+                "<< /Title (First section) /Dest [3 0 R /Fit] /Next 7 0 R >>",
+                "<< /Title (Second section) /Dest [3 0 R /Fit] >>",
+            ],
+        );
+        let doc = PdfDocument::from_bytes(bytes).expect("fixture parses");
+
+        let outline = doc.get_outline().expect("no error").expect("items");
+
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].title, "Chapter");
+        let titles: Vec<&str> = outline[0]
+            .children
+            .iter()
+            .map(|c| c.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["First section", "Second section"]);
+        assert!(matches!(
+            outline[0].children[0].dest,
+            Some(Destination::PageIndex(0))
+        ));
     }
 }
